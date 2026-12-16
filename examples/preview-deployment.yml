@@ -1,0 +1,48 @@
+# Affected tests against a Vercel / Netlify preview deployment.
+#
+# Copy to .github/workflows/testvibe-preview.yml. Vercel and Netlify report each preview
+# deploy to GitHub as a deployment; when it succeeds GitHub fires `deployment_status`, and
+# this job runs the TestVibe tests that cover the change against THAT preview URL — so the
+# check verifies the pull request's own code, not whatever is on staging.
+#
+# Needs: the TESTVIBE_API_KEY repository secret, and (for the PR comment) the TestVibe GitHub
+# App installed on the repository.
+name: TestVibe on preview
+
+on: deployment_status
+
+permissions:
+  contents: read
+  pull-requests: read     # lets the action find the PR that owns the deployed commit
+
+jobs:
+  affected:
+    # Only successful PREVIEW deploys. Vercel names the environment "Preview";
+    # Netlify uses "deploy-preview" (check yours under the repository's Deployments page).
+    if: >-
+      github.event.deployment_status.state == 'success' &&
+      github.event.deployment_status.environment_url != '' &&
+      (github.event.deployment_status.environment == 'Preview' ||
+       github.event.deployment_status.environment == 'deploy-preview')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.deployment.sha }}
+          fetch-depth: 0        # verify diffs the deployed commit against the default branch
+
+      - uses: testvibe/affected-tests@v1
+        with:
+          project: checkout-service
+          api-key: ${{ secrets.TESTVIBE_API_KEY }}
+          url: ${{ github.event.deployment_status.environment_url }}
+          # on-unmapped: fail     (default) — a preview nothing tested is not a green check
+          # pr-comment: true      (default) — TestVibe comments its verdict + videos on the PR
+          junit: testvibe-results.xml
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: testvibe-junit
+          path: testvibe-results.xml
+          if-no-files-found: ignore

@@ -1,0 +1,185 @@
+name: TestVibe affected tests
+description: Run only the TestVibe tests that cover the files this pull request changed, and report them on the PR.
+author: TestVibe
+
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  project:
+    description: TestVibe project slug or id. Defaults to the TESTVIBE_PROJECT environment variable.
+    required: false
+    default: ''
+  api-key:
+    description: >-
+      A TestVibe API key. Store it as an encrypted repository secret and pass
+      secrets.TESTVIBE_API_KEY — never inline it.
+    required: true
+  server:
+    description: TestVibe server URL. Override for self-hosted.
+    required: false
+    default: https://testvibe.app
+  base:
+    description: >-
+      The ref to diff against. Defaults to the pull request's base branch, which is
+      what you want on a pull_request trigger. Requires fetch-depth 0 on checkout —
+      a shallow clone has no merge base to diff against.
+    required: false
+    default: ''
+  url:
+    description: Site URL override for this run (defaults to the project's configured environment).
+    required: false
+    default: ''
+  wait:
+    description: >-
+      Wait for the dispatched runs and fail the job if any test fails. Set to 'false'
+      to dispatch and move on — the job then reports nothing about the outcome.
+    required: false
+    default: 'true'
+  timeout:
+    description: Seconds to wait in total before giving up with "no verdict" (exit 3). Empty uses the CLI default.
+    required: false
+    default: ''
+  run-everything-when-unmapped:
+    description: >-
+      When no test maps to the changed files, run the WHOLE suite instead of nothing.
+      Off by default on purpose: a 26-minute suite triggered by an unmapped file is a
+      surprise, and the honest report ("nothing covers this") is the more useful signal.
+    required: false
+    default: 'false'
+  on-unmapped:
+    description: >-
+      What a run that verified NOTHING (empty diff, no coverage map, no test covers the
+      changed files) does to the job: 'fail' (exit 4, "nothing verified") or 'pass'.
+      Defaults to fail — a green check must mean something was tested. The job summary
+      says "Not verified: 0 tests ran" either way.
+    required: false
+    default: fail
+  pr-comment:
+    description: >-
+      Let TestVibe post its verdict (and a video link per test) as one comment on the pull
+      request, edited in place. Needs the TestVibe GitHub App on the repository. 'false' opts out.
+    required: false
+    default: 'true'
+  pr:
+    description: >-
+      Pull request number to report on. Read from the event on pull_request; on
+      deployment_status (preview deploys) it is looked up from the deployed commit with
+      github-token when empty.
+    required: false
+    default: ''
+  github-token:
+    description: Token used only to look up the PR of a deployment_status event (needs pull-requests read).
+    required: false
+    default: ${{ github.token }}
+  junit:
+    description: Also write JUnit XML of the results to this path (requires wait), e.g. for Xray, Zephyr or a test-report action.
+    required: false
+    default: ''
+  cli-version:
+    description: Version of the `testvibe` npm package to run.
+    required: false
+    default: latest
+
+outputs:
+  exit-code:
+    description: 0 all affected tests passed · 1 a test failed · 3 the wait ended with no verdict · 4 nothing was verified (on-unmapped fail).
+    value: ${{ steps.verify.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      env:
+        TESTVIBE_API_KEY: ${{ inputs.api-key }}
+        TESTVIBE_SERVER: ${{ inputs.server }}
+        TESTVIBE_PROJECT: ${{ inputs.project }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_WAIT: ${{ inputs.wait }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_ALL: ${{ inputs.run-everything-when-unmapped }}
+        INPUT_CLI_VERSION: ${{ inputs.cli-version }}
+        INPUT_ON_UNMAPPED: ${{ inputs.on-unmapped }}
+        INPUT_PR_COMMENT: ${{ inputs.pr-comment }}
+        INPUT_PR: ${{ inputs.pr }}
+        INPUT_JUNIT: ${{ inputs.junit }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        # GitHub invokes a composite bash step as `bash -eo pipefail`. Under -e a plain
+        # `[ -n "$X" ] && ARGS+=(…)` that evaluates FALSE aborts the whole step, and the
+        # `npx` line below is *expected* to exit non-zero when a test fails — which is the
+        # verdict, not an error. So handle status explicitly.
+        set +e
+        set -uo pipefail
+
+        if [ -z "${TESTVIBE_API_KEY}" ]; then
+          echo "::error::No API key. Pass api-key: \${{ secrets.TESTVIBE_API_KEY }}."
+          exit 1
+        fi
+
+        # The ref to diff against. On a pull_request trigger GITHUB_BASE_REF is the target
+        # branch; it is empty on push, where HEAD~1 is the closest honest equivalent.
+        # On deployment_status (a preview deploy) there is no base ref either; the honest
+        # comparison is the repository's default branch.
+        BASE="${INPUT_BASE}"
+        if [ -z "${BASE}" ]; then
+          if [ -n "${GITHUB_BASE_REF:-}" ]; then
+            BASE="origin/${GITHUB_BASE_REF}"
+          elif [ "${GITHUB_EVENT_NAME:-}" = "deployment_status" ]; then
+            DEFAULT_BRANCH="$(node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(process.env.GITHUB_EVENT_PATH,"utf8")).repository.default_branch||"")}catch{}')"
+            BASE="origin/${DEFAULT_BRANCH:-main}"
+          else
+            BASE="HEAD~1"
+          fi
+        fi
+
+        # A deployment_status payload names the commit, not the pull request. Look the PR up
+        # from the commit so TestVibe can comment on it; if that fails, verify still runs —
+        # it just reports nowhere but the job summary.
+        PR="${INPUT_PR}"
+        if [ -z "${PR}" ] && [ "${GITHUB_EVENT_NAME:-}" = "deployment_status" ] && [ "${INPUT_PR_COMMENT}" = "true" ]; then
+          SHA="$(node -e 'try{process.stdout.write(JSON.parse(require("fs").readFileSync(process.env.GITHUB_EVENT_PATH,"utf8")).deployment.sha||"")}catch{}')"
+          if [ -n "${SHA}" ] && [ -n "${GH_TOKEN:-}" ]; then
+            PR="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/pulls" --jq '[.[] | select(.state == "open")][0].number // empty' 2>/dev/null)"
+          fi
+          if [ -z "${PR}" ]; then
+            echo "::notice::No open pull request found for this deployment's commit — TestVibe will report in the job summary only."
+          fi
+        fi
+
+        # A shallow clone cannot produce a diff against the base, and `git diff` against a
+        # ref that is not there fails in a way that reads like a TestVibe problem. Say what
+        # it actually is, and what fixes it.
+        if ! git rev-parse --verify --quiet "${BASE}" >/dev/null; then
+          echo "::error::Cannot resolve '${BASE}' in this checkout. Add 'fetch-depth: 0' to actions/checkout so the base commit is present."
+          exit 1
+        fi
+
+        ARGS=(verify --git "${BASE}" --summary "${GITHUB_STEP_SUMMARY}")
+        if [ -n "${INPUT_URL}" ];      then ARGS+=(--url "${INPUT_URL}"); fi
+        if [ "${INPUT_WAIT}" = "true" ]; then ARGS+=(--wait); fi
+        if [ -n "${INPUT_TIMEOUT}" ];  then ARGS+=(--timeout "${INPUT_TIMEOUT}"); fi
+        if [ "${INPUT_ALL}" = "true" ];  then ARGS+=(--all); fi
+        if [ -n "${INPUT_ON_UNMAPPED}" ]; then ARGS+=(--on-unmapped "${INPUT_ON_UNMAPPED}"); fi
+        if [ "${INPUT_PR_COMMENT}" != "true" ]; then ARGS+=(--no-pr-comment);
+        elif [ -n "${PR}" ];        then ARGS+=(--pr "${PR}"); fi
+        if [ -n "${INPUT_JUNIT}" ];    then ARGS+=(--junit "${INPUT_JUNIT}"); fi
+
+        npx --yes "testvibe@${INPUT_CLI_VERSION}" "${ARGS[@]}"
+        CODE=$?
+        echo "exit-code=${CODE}" >> "${GITHUB_OUTPUT}"
+
+        # 3 is "we stopped waiting", not "your tests failed". Surface it as a distinct
+        # annotation so a busy pool is never triaged as a broken change.
+        if [ "${CODE}" = "3" ]; then
+          echo "::warning::The wait ended before every affected run finished — no verdict. This is not a test failure; see the run links in the summary."
+        fi
+        # 4 is "nothing verified": no test ran for this change. Not a broken change either —
+        # the remedy is to map tests to this code (coverage scan or @covers: tags).
+        if [ "${CODE}" = "4" ]; then
+          echo "::error::Not verified: 0 tests ran. No TestVibe test covers this change — run a coverage scan or tag features with @covers:, or set on-unmapped: pass."
+        fi
+        exit "${CODE}"
